@@ -244,7 +244,8 @@ impl Alipay {
             text: [text(&value, "msg"), text(&value, "sub_msg")].join(": "),
             trace: String::new(),
         };
-        if code.is_empty() || code == "20000" || said.code.contains("SYSTEM_ERROR") {
+        // 20000: they are not well; 40005: too many requests.
+        if ["", "20000", "40005"].contains(&code.as_str()) || said.code.contains("SYSTEM_ERROR") {
             return Answer::Unknown(said);
         }
         failed(200, why(&code, &said.code), said)
@@ -260,6 +261,7 @@ fn why(code: &str, detail: &str) -> Why {
         | "CONTEXT_INCONSISTENT"
         | "TRADE_HAS_FINISHED"
         | "DUPLICATE_REQUEST"
+        | "DISCORDANT_REPEAT_REQUEST"
         | "REQUEST_PROCESSING" => Why::Used,
         "SELLER_BALANCE_NOT_ENOUGH" | "PAYER_BALANCE_NOT_ENOUGH" | "BALANCE_IS_NOT_ENOUGH" => {
             Why::Funds
@@ -557,7 +559,7 @@ impl Provider for Alipay {
         self.send("alipay.trade.fastpay.refund.query", &content, "", call)
     }
 
-    fn refunded(&self, answer: &Response<Vec<u8>>) -> Answer<Refund> {
+    fn refunded(&self, number: &str, answer: &Response<Vec<u8>>) -> Answer<Refund> {
         let told_ = match self.read(answer) {
             Answer::Done(told) => told,
             Answer::Refused(why, said) => return Answer::Refused(why, said),
@@ -565,6 +567,10 @@ impl Provider for Alipay {
         };
         let value = &told_.value;
         let asked = told_.method == "alipay.trade.fastpay.refund.query";
+        let theirs = text(value, "out_request_no");
+        if !theirs.is_empty() && theirs != number {
+            return unclear(answer, "damaged", "");
+        }
         let done = if asked {
             text(value, "refund_status") == "REFUND_SUCCESS"
         } else {

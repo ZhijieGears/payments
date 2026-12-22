@@ -14,7 +14,9 @@ use crate::kinds::{
     Agree, Agreement, Answer, Back, Call, Collect, Event, Go, Kind, Order, Part, Pay, Payment,
     Payout, Provider, Refund, Row, Said, Sent, Start, State, Step, Then, Way, What, Which, Why,
 };
-use crate::wire::{address, check, day, failed, find, form, header, request, text, unclear, whole};
+use crate::wire::{
+    address, check, day, escape, failed, find, form, header, request, text, unclear, whole,
+};
 
 const HOST: &str = "https://api.stripe.com";
 
@@ -67,7 +69,11 @@ impl Stripe {
         if !known || !plain(&keys.secret) {
             return Err(Error::BadKey("secret"));
         }
-        if keys.events.iter().any(|e| !e.starts_with("whsec_")) {
+        if keys
+            .events
+            .iter()
+            .any(|e| e.strip_prefix("whsec_").is_none_or(str::is_empty))
+        {
             return Err(Error::BadKey("events"));
         }
         let events = keys.events.iter();
@@ -174,6 +180,13 @@ fn to_theirs(amount: i64, currency: &str) -> Result<String, Error> {
     Ok((theirs / less).to_string())
 }
 
+/// A fee may have parts of our unit where they count finer: rounded.
+fn near(amount: i64, currency: &str) -> Option<i64> {
+    let (more, less) = rate(currency);
+    let half = if amount < 0 { -more / 2 } else { more / 2 };
+    Some(amount.checked_mul(less)?.checked_add(half)? / more)
+}
+
 fn to_ours(amount: i64, currency: &str) -> Option<i64> {
     let (more, less) = rate(currency);
     Some(amount.checked_mul(less)? / more)
@@ -205,6 +218,21 @@ fn payment(value: &Value) -> Option<Payment> {
         "checkout.session" => session(value),
         _ => None,
     }
+}
+
+/// Those of a list that bear this number of ours.
+fn listed<'a>(value: &'a Value, number: &str) -> Option<Vec<&'a Value>> {
+    let all = find(value, "data")?.as_array()?;
+    let ours = |one: &&Value| text(one, "metadata/number") == number;
+    Some(all.iter().filter(ours).collect())
+}
+
+fn none<T>() -> Answer<T> {
+    Answer::Refused(Why::NotFound, Said::default())
+}
+
+fn is_list(value: &Value) -> bool {
+    matches!(text(value, "object").as_str(), "list" | "search_result")
 }
 
 fn intent(value: &Value) -> Option<Payment> {
@@ -288,6 +316,9 @@ fn session(value: &Value) -> Option<Payment> {
 }
 
 fn refund(value: &Value) -> Option<Refund> {
+    if text(value, "object") != "refund" {
+        return None;
+    }
     let state = match text(value, "status").as_str() {
         "succeeded" => Sent::Done,
         "pending" => Sent::Moving,
@@ -461,8 +492,19 @@ impl Provider for Stripe {
     }
 
     fn find(&self, payment: &Which, _: &Call) -> Result<Request<Vec<u8>>, Error> {
-        known(&payment.id, "payment")?;
         let id = &payment.id;
+        if id.is_empty() {
+            known(&payment.number, "payment")?;
+            let mut query = String::new();
+            escape(
+                &format!("metadata['number']:'{}'", payment.number),
+                &mut query,
+            );
+            return self.ask(&format!(
+                "/v1/payment_intents/search?query={query}&limit=100&expand[]=data.latest_charge"
+            ));
+        }
+        known(id, "payment")?;
         self.ask(&if id.starts_with("cs_") {
             format!("/v1/checkout/sessions/{id}?expand[]=payment_intent.latest_charge")
         } else {
@@ -471,7 +513,22 @@ impl Provider for Stripe {
     }
 
     fn found(&self, answer: &Response<Vec<u8>>) -> Answer<Payment> {
-        told(answer, payment)
+        let value = match read(answer) {
+            Answer::Done(value) if is_list(&value) => value,
+            _ => return told(answer, payment),
+        };
+        let all = find(&value, "data").and_then(Value::as_array);
+        let all = all.and_then(|all| all.iter().map(payment).collect::<Option<Vec<_>>>());
+        let trace = header(answer.headers(), "request-id");
+        // Several pages may have been made for one order: what counts is whether one was paid.
+        let order = [State::Paid, State::Moving, State::Open, State::Closed];
+        match all {
+            None => unclear(answer, "damaged", trace),
+            Some(all) => all
+                .into_iter()
+                .min_by_key(|one| order.iter().position(|state| *state == one.state))
+                .map_or_else(none, Answer::Done),
+        }
     }
 
     fn close(&self, payment: &Which, _: &Call) -> Result<Request<Vec<u8>>, Error> {
@@ -486,7 +543,10 @@ impl Provider for Stripe {
     }
 
     fn closed(&self, answer: &Response<Vec<u8>>) -> Answer<()> {
-        read(answer).map(|_| ())
+        told(answer, |value| {
+            let state = payment(value)?.state;
+            (state == State::Closed).then_some(())
+        })
     }
 
     fn refund(&self, back: &Back, _: &Call) -> Result<Request<Vec<u8>>, Error> {
@@ -511,13 +571,43 @@ impl Provider for Stripe {
         self.send("/v1/refunds", &fields, &format!("refund-{}", back.number))
     }
 
-    fn find_refund(&self, _: &Which, refund: &Which, _: &Call) -> Result<Request<Vec<u8>>, Error> {
+    fn find_refund(
+        &self,
+        payment: &Which,
+        refund: &Which,
+        _: &Call,
+    ) -> Result<Request<Vec<u8>>, Error> {
+        if refund.id.is_empty() {
+            known(&refund.number, "refund")?;
+            known(&payment.id, "payment")?;
+            let payment = &payment.id;
+            return self.ask(&format!("/v1/refunds?payment_intent={payment}&limit=100"));
+        }
         known(&refund.id, "refund")?;
         self.ask(&format!("/v1/refunds/{}", refund.id))
     }
 
-    fn refunded(&self, answer: &Response<Vec<u8>>) -> Answer<Refund> {
-        told(answer, refund)
+    fn refunded(&self, number: &str, answer: &Response<Vec<u8>>) -> Answer<Refund> {
+        let value = match read(answer) {
+            Answer::Done(value) => value,
+            Answer::Refused(why, said) => return Answer::Refused(why, said),
+            Answer::Unknown(said) => return Answer::Unknown(said),
+        };
+        let trace = header(answer.headers(), "request-id");
+        let more = find(&value, "has_more").and_then(Value::as_bool) == Some(true);
+        let one = if is_list(&value) {
+            match listed(&value, number) {
+                Some(found) if found.is_empty() && !more => return none(),
+                Some(found) => found.first().copied(),
+                None => None,
+            }
+        } else {
+            Some(&value)
+        };
+        match one.and_then(refund) {
+            Some(one) if one.number.is_empty() || one.number == number => Answer::Done(one),
+            _ => unclear(answer, "damaged", trace),
+        }
     }
 
     fn pay_out(&self, pay: &Pay, _: &Call) -> Result<Request<Vec<u8>>, Error> {
@@ -528,18 +618,35 @@ impl Provider for Stripe {
             .add("amount", to_theirs(pay.amount, &pay.currency)?)
             .add("currency", pay.currency.to_ascii_lowercase())
             .add("destination", pay.to.as_str())
+            // By this it can be found again.
+            .add("transfer_group", pay.number.as_str())
             .add("description", pay.title.as_str())
             .add("metadata[number]", pay.number.as_str());
         self.send("/v1/transfers", &fields, &format!("payout-{}", pay.number))
     }
 
     fn find_payout(&self, payout: &Which, _: &Call) -> Result<Request<Vec<u8>>, Error> {
+        if payout.id.is_empty() {
+            known(&payout.number, "payout")?;
+            let number = &payout.number;
+            return self.ask(&format!("/v1/transfers?transfer_group={number}&limit=1"));
+        }
         known(&payout.id, "payout")?;
         self.ask(&format!("/v1/transfers/{}", payout.id))
     }
 
     fn paid_out(&self, answer: &Response<Vec<u8>>) -> Answer<Payout> {
-        told(answer, payout)
+        let value = match read(answer) {
+            Answer::Done(value) if is_list(&value) => value,
+            _ => return told(answer, payout),
+        };
+        let all = find(&value, "data").and_then(Value::as_array);
+        let trace = header(answer.headers(), "request-id");
+        match all.map(|all| all.first().map(payout)) {
+            Some(None) => none(),
+            Some(Some(Some(one))) => Answer::Done(one),
+            _ => unclear(answer, "damaged", trace),
+        }
     }
 
     fn agree(&self, agree: &Agree, _: &Way, _: &Call) -> Result<Collect, Error> {
@@ -694,7 +801,17 @@ impl Provider for Stripe {
             | "payment_intent.payment_failed"
             | "payment_intent.canceled" => payment(thing).map(What::Payment),
             _ if kind.starts_with("checkout.session.") => match text(thing, "mode").as_str() {
-                "payment" => payment(thing).map(What::Payment),
+                "payment" => payment(thing).map(|mut one| {
+                    // The bank said no, and this page cannot be used again.
+                    if kind == "checkout.session.async_payment_failed" {
+                        one.state = State::Closed;
+                        one.failure = Some(Said {
+                            code: "async_payment_failed".to_owned(),
+                            ..Said::default()
+                        });
+                    }
+                    What::Payment(one)
+                }),
                 "setup" => agreement(thing).map(What::Agreement),
                 _ => Some(What::Other(kind.clone())),
             },
@@ -776,7 +893,7 @@ fn row(value: &Value) -> Option<Row> {
         },
         payment,
         amount: amount(value, "amount")?,
-        fee: amount(value, "fee")?,
+        fee: near(whole(value, "fee")?, &unit(value))?,
         currency: unit(value),
         at: second(value, "created")?,
         title: text(value, "description"),

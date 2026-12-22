@@ -267,7 +267,9 @@ fn refund(value: &Value) -> Option<Refund> {
     let state = match code.as_str() {
         "SUCCESS" => Sent::Done,
         "PROCESSING" => Sent::Moving,
-        "CLOSED" | "ABNORMAL" => Sent::Failed,
+        "CLOSED" => Sent::Failed,
+        // The card does not take it: we have to do it by hand, on their pages.
+        "ABNORMAL" => Sent::Waiting,
         _ => return None,
     };
     Some(Refund {
@@ -281,7 +283,7 @@ fn refund(value: &Value) -> Option<Refund> {
         amount: whole(value, "amount/refund"),
         currency: "CNY".to_owned(),
         at: time(value, "success_time"),
-        failure: (state == Sent::Failed).then(|| Said {
+        failure: (code == "CLOSED" || code == "ABNORMAL").then(|| Said {
             code,
             ..Said::default()
         }),
@@ -299,7 +301,8 @@ impl Provider for WeChat {
         let mut body = json!({
             "appid": self.app,
             "mchid": self.merchant,
-            "description": cut(&order.title, 127),
+            // In their statement it stands between two of these.
+            "description": cut(&order.title.replace(['`', '\r', '\n'], " "), 127),
             "out_trade_no": order.number,
             "notify_url": order.notify,
             "amount": {"total": order.amount, "currency": "CNY"},
@@ -472,8 +475,10 @@ impl Provider for WeChat {
         self.send(Method::GET, &path, None, None, call)
     }
 
-    fn refunded(&self, answer: &Response<Vec<u8>>) -> Answer<Refund> {
-        told(answer, self.read(answer), refund)
+    fn refunded(&self, number: &str, answer: &Response<Vec<u8>>) -> Answer<Refund> {
+        told(answer, self.read(answer), |value| {
+            refund(value).filter(|one| one.number.is_empty() || one.number == number)
+        })
     }
 
     fn pay_out(&self, pay: &Pay, call: &Call) -> Result<Request<Vec<u8>>, Error> {
@@ -727,7 +732,7 @@ fn told<T>(
     }
 }
 
-/// The lines of a statement: values begin with a back tick and are separated by commas, which are in no value.
+/// The lines of a statement: values begin with a back tick and are separated by commas. If there are more or fewer than there should be, somebody has put such signs into a title, and nothing can be believed.
 fn rows(file: &str) -> Option<Vec<Row>> {
     let mut lines = file.trim_start_matches('\u{FEFF}').lines();
     let names: Vec<&str> = lines.next()?.split(',').map(str::trim).collect();
@@ -744,9 +749,12 @@ fn rows(file: &str) -> Option<Vec<Row>> {
     for line in lines {
         // Then come the sums, under names of their own.
         let Some(line) = line.strip_prefix('`') else {
-            break;
+            return line.starts_with("总交易单数").then_some(out);
         };
         let values: Vec<&str> = line.split(",`").collect();
+        if values.len() != names.len() {
+            return None;
+        }
         let value = |n: usize| values.get(n).copied().unwrap_or("").trim();
         let unit = value(currency);
         let payment = Which {
@@ -778,7 +786,8 @@ fn rows(file: &str) -> Option<Vec<Row>> {
             title: value(title).to_owned(),
         });
     }
-    Some(out)
+    // The sums are missing: it was cut off.
+    None
 }
 
 /// A fee: rounded to cents, for old statements have five digits.

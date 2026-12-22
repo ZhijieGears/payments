@@ -308,7 +308,7 @@ fn what_is_refused_and_what_is_not_known() {
     let wechat = wechat();
     let said = |status, code: &str| {
         let body = format!(r#"{{"code":"{code}","message":"x"}}"#);
-        wechat.refunded(&answer(status, &body))
+        wechat.refunded("BACK_1", &answer(status, &body))
     };
     for (status, code, why) in [
         (404, "RESOURCE_NOT_EXISTS", Why::NotFound),
@@ -334,7 +334,7 @@ fn what_is_refused_and_what_is_not_known() {
         assert!(matches!(said(status, code), Answer::Unknown(_)), "{code}");
     }
     // Something between us and them.
-    let page = wechat.refunded(&answer(502, "<html>"));
+    let page = wechat.refunded("BACK_1", &answer(502, "<html>"));
     assert!(matches!(page, Answer::Unknown(s) if s.code == "damaged"));
 }
 
@@ -371,11 +371,17 @@ fn closed_and_paid_back() {
         Error::BadField("amount")
     );
     let said = r#"{"refund_id":"50000000382019052709732678859","out_refund_no":"BACK_1","transaction_id":"1217752501201407033233368018","out_trade_no":"ORDER_1001","channel":"ORIGINAL","create_time":"2020-12-01T16:18:12+08:00","status":"PROCESSING","amount":{"total":100,"refund":40,"currency":"CNY"}}"#;
-    let Answer::Done(refund) = wechat.refunded(&signed(200, said)) else {
+    let Answer::Done(refund) = wechat.refunded("BACK_1", &signed(200, said)) else {
         panic!()
     };
     assert_eq!((refund.state, refund.amount), (Sent::Moving, Some(40)));
     assert_eq!(refund.payment.number, "ORDER_1001");
+    // The card does not take it: the money is not ours again, and somebody has to act.
+    let stuck = said.replace("PROCESSING", "ABNORMAL");
+    let stuck = wechat.refunded("BACK_1", &signed(200, &stuck));
+    assert!(matches!(stuck, Answer::Done(r) if r.state == Sent::Waiting && r.failure.is_some()));
+    let other = wechat.refunded("BACK_2", &signed(200, said));
+    assert!(matches!(other, Answer::Unknown(_)));
     let request = wechat
         .find_refund(&back.payment, &number("BACK_1"), &call())
         .unwrap();
@@ -456,7 +462,7 @@ fn what_they_send() {
         .unwrap();
     match event.what {
         What::Refund(refund) => {
-            assert_eq!((refund.state, refund.amount), (Sent::Failed, Some(999)));
+            assert_eq!((refund.state, refund.amount), (Sent::Waiting, Some(999)));
         }
         other => panic!("{other:?}"),
     }
@@ -544,6 +550,29 @@ fn the_statement_of_a_day() {
     assert!(matches!(changed, Answer::Unknown(s) if s.code == "damaged"));
     let small = wechat.billed(&step, &answer(200, file), 100, &call());
     assert!(matches!(small, Answer::Unknown(s) if s.code == "too_large"));
+
+    // A title that looks like money, and a file without its end: nothing is believed.
+    for (one, other) in [
+        ("Two chairs", "x,`,`-9.00000,`0.60%,`99.00,`0.00,`"),
+        ("Two chairs", "x\ny"),
+        ("总交易单数", "`总交易单数"),
+    ] {
+        let forged = file.replace(one, other);
+        let sum = digest(&SHA1_FOR_LEGACY_USE_ONLY, forged.as_bytes());
+        let sum: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let said = json!({"hash_type": "SHA1", "hash_value": sum,
+            "download_url": "https://api.mch.weixin.qq.com/v3/billdownload/file?token=xx"});
+        let begun = wechat.bill(day, &call()).unwrap();
+        let said = signed(200, &said.to_string());
+        let Answer::Done(part) = wechat.billed(&begun, &said, most, &call()) else {
+            panic!()
+        };
+        let read = wechat.billed(&part.next.unwrap(), &answer(200, &forged), most, &call());
+        assert!(
+            matches!(read, Answer::Unknown(s) if s.code == "damaged"),
+            "{other}"
+        );
+    }
 
     // A day without anything, and one that is not ready yet.
     let step = wechat.bill(day, &call()).unwrap();

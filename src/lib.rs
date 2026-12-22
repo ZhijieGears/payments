@@ -56,7 +56,7 @@ pub use kinds::{
 };
 #[cfg(feature = "sepa")]
 pub use sepa::{
-    Account, Address, Batch, Debit, Reply, Scheme, Transfer, Turn, Verdict, debits, is_iban,
+    About, Account, Address, Batch, Debit, Reply, Scheme, Transfer, Turn, Verdict, debits, is_iban,
     replies, transfers,
 };
 #[cfg(feature = "stripe")]

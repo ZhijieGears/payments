@@ -121,21 +121,38 @@ pub enum Verdict {
     Done,
     /// Will not be carried out.
     Refused,
+    /// The bank has a word for it that is not known here: see `status`.
+    Unknown,
+}
+
+/// What a reply is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum About {
+    /// All that is in the file.
+    File,
+    /// A group in it.
+    Group,
+    /// One payment.
+    One,
 }
 
 /// What the bank says to a file, a group or a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
+    /// What it is about.
+    pub about: About,
     /// Your number of the file.
     pub batch: String,
     /// The group in the file: that of the file with `-1`, `-2` behind it. Empty if it is about all.
     pub group: String,
-    /// Your number of the payment. Empty if it is about the whole group or file.
+    /// Your number of the payment. Empty if it is about the whole group or file, or if the bank does not say which one it means: then ask it.
     pub number: String,
     /// How far it is. None if the bank says only why something is so.
     pub verdict: Option<Verdict>,
-    /// The code of the bank for why, as `AC04`: the account is closed.
-    pub reason: String,
+    /// The same in the word of the bank, as `RJCT`; empty if there is none.
+    pub status: String,
+    /// The codes of the bank for why, as `AC04`: the account is closed.
+    pub reasons: Vec<String>,
     /// What it says besides.
     pub text: String,
 }
@@ -197,6 +214,7 @@ fn check_digits(text: &str) -> bool {
 
 /// A file of transfers in euros: ISO 20022 `pain.001.001.09`. `instant` is within ten seconds, if our bank offers it.
 pub fn transfers(batch: &Batch, instant: bool, list: &[Transfer]) -> Result<String, Error> {
+    alone(list.iter().map(|one| one.number.as_str()))?;
     let ours = account(&batch.ours).map_err(Error::BadField)?;
     let mut out = File::begin("pain.001.001.09", "CstmrCdtTrfInitn", batch, list.len())?;
     let sum = sum(list.iter().map(|t| t.amount))?;
@@ -238,6 +256,7 @@ pub fn debits(
     scheme: Scheme,
     list: &[Debit],
 ) -> Result<String, Error> {
+    alone(list.iter().map(|one| one.number.as_str()))?;
     let ours = account(&batch.ours).map_err(Error::BadField)?;
     // The three letters after the check digits are ours to choose and do not count.
     let plain = [creditor.get(..4), creditor.get(7..)];
@@ -312,6 +331,17 @@ pub fn debits(
     }
     out.0.push_str("</CstmrDrctDbtInitn></Document>");
     Ok(out.0)
+}
+
+/// The bank tells by the number which one it means: none may be there twice.
+fn alone<'a>(numbers: impl Iterator<Item = &'a str>) -> Result<(), Error> {
+    let mut seen = std::collections::HashSet::new();
+    for (line, number) in numbers.enumerate() {
+        if !seen.insert(number.trim()) {
+            return Err(Error::BadLine(line, "number"));
+        }
+    }
+    Ok(())
 }
 
 /// The sum, if each one is one that banks take; else says which is not.
@@ -546,7 +576,9 @@ impl File {
 
     fn text(&mut self, text: &str) -> Result<(), &'static str> {
         let blankless: String = text.chars().filter(|c| *c != ' ').collect();
-        if text.chars().count() > 140 {
+        // As it is written: some letters become two.
+        let written = latin(text, usize::MAX);
+        if written.chars().count() > 140 {
             return Err("text");
         }
         if text.trim().is_empty() {
@@ -563,7 +595,7 @@ impl File {
             self.tag("Ref", &blankless);
             self.0.push_str("</CdtrRefInf></Strd>");
         } else {
-            self.tag("Ustrd", &latin(text, 140));
+            self.tag("Ustrd", &written);
         }
         self.0.push_str("</RmtInf>");
         Ok(())
@@ -590,16 +622,26 @@ pub fn replies(file: &[u8], most: usize) -> Result<Vec<Reply>, Error> {
                 if name == "OrgnlPmtInfAndSts" {
                     group.clear();
                 }
-                if ["OrgnlGrpInfAndSts", "OrgnlPmtInfAndSts", "TxInfAndSts"].contains(&&*name) {
-                    if out.len() >= most {
+                let about = match name.as_str() {
+                    "OrgnlGrpInfAndSts" => Some(About::File),
+                    "OrgnlPmtInfAndSts" => Some(About::Group),
+                    "TxInfAndSts" => Some(About::One),
+                    _ => None,
+                };
+                if let Some(about) = about {
+                    // A group with nothing to say itself only holds what is said to its payments.
+                    out.pop_if(|last| last.is_empty());
+                    if out.len() > most {
                         return Err(Error::TooLarge);
                     }
                     out.push(Reply {
+                        about,
                         batch: batch.clone(),
                         group: group.clone(),
                         number: String::new(),
                         verdict: None,
-                        reason: String::new(),
+                        status: String::new(),
+                        reasons: Vec::new(),
                         text: String::new(),
                     });
                 }
@@ -641,10 +683,14 @@ pub fn replies(file: &[u8], most: usize) -> Result<Vec<Reply>, Error> {
                     }
                     ("TxInfAndSts", "OrgnlEndToEndId") => last.number = said.to_owned(),
                     (_, "GrpSts" | "PmtInfSts" | "TxSts") => {
-                        last.verdict = Some(verdict(said).ok_or(Error::Damaged)?);
+                        if last.verdict.is_some() {
+                            return Err(Error::Damaged);
+                        }
+                        last.verdict = Some(verdict(said));
+                        last.status = said.to_owned();
                     }
                     ("Rsn", "Cd" | "Prtry") if path.iter().any(|p| p == "StsRsnInf") => {
-                        last.reason = said.to_owned()
+                        last.reasons.push(said.to_owned());
                     }
                     ("StsRsnInf", "AddtlInf") => {
                         if !last.text.is_empty() {
@@ -663,18 +709,26 @@ pub fn replies(file: &[u8], most: usize) -> Result<Vec<Reply>, Error> {
     if !known || !path.is_empty() {
         return Err(Error::Damaged);
     }
-    // A group that has nothing to say itself only holds what is said to its payments.
-    out.retain(|r| r.verdict.is_some() || !r.reason.is_empty() || !r.number.is_empty());
+    out.pop_if(|last| last.is_empty());
+    if out.len() > most {
+        return Err(Error::TooLarge);
+    }
     Ok(out)
 }
 
-fn verdict(code: &str) -> Option<Verdict> {
-    Some(match code {
+impl Reply {
+    fn is_empty(&self) -> bool {
+        self.verdict.is_none() && self.reasons.is_empty() && self.number.is_empty()
+    }
+}
+
+fn verdict(code: &str) -> Verdict {
+    match code {
         "RCVD" | "PDNG" | "PATC" => Verdict::Waiting,
         "ACTC" | "ACCP" | "ACSP" | "ACWC" | "ACWP" | "ACFC" => Verdict::Accepted,
         "PART" => Verdict::Partly,
         "ACSC" | "ACCC" => Verdict::Done,
         "RJCT" | "CANC" => Verdict::Refused,
-        _ => return None,
-    })
+        _ => Verdict::Unknown,
+    }
 }

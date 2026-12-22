@@ -342,7 +342,7 @@ fn paid_back() {
         content,
         json!({"out_trade_no": "ORDER_1001", "out_request_no": "BACK_1", "refund_amount": "40.00", "refund_reason": "Broken"})
     );
-    let read = |method: &str, content: &str| alipay.refunded(&signed(method, content));
+    let read = |method: &str, content: &str| alipay.refunded("BACK_1", &signed(method, content));
     let done = read(
         "alipay.trade.refund",
         r#"{"code":"10000","msg":"Success","trade_no":"2013","out_trade_no":"ORDER_1001","fund_change":"Y","refund_fee":"40.00"}"#,
@@ -365,6 +365,11 @@ fn paid_back() {
         r#"{"code":"10000","msg":"Success","out_request_no":"BACK_1","out_trade_no":"ORDER_1001","trade_no":"2013","refund_amount":"40.00","total_amount":"88.88","refund_status":"REFUND_SUCCESS","gmt_refund_pay":"2026-12-22 18:00:01"}"#,
     );
     assert!(matches!(done, Answer::Done(r) if r.state == Sent::Done && r.amount == Some(4_000)));
+    let often = read(
+        method,
+        r#"{"code":"40005","msg":"Call Limited","sub_code":"isv.app-call-limited"}"#,
+    );
+    assert!(matches!(often, Answer::Unknown(_)));
     let none = read(method, r#"{"code":"10000","msg":"Success"}"#);
     assert!(matches!(none, Answer::Refused(Why::NotFound, _)));
 }

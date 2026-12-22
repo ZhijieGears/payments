@@ -1,6 +1,6 @@
 use payments::{
-    Account, Address, Batch, Debit, Error, Reply, Scheme, Transfer, Turn, Verdict, debits, is_iban,
-    replies, transfers,
+    About, Account, Address, Batch, Debit, Error, Reply, Scheme, Transfer, Turn, Verdict, debits,
+    is_iban, replies, transfers,
 };
 
 fn batch() -> Batch {
@@ -62,8 +62,8 @@ fn a_file_of_transfers() {
             ..account("Uhren AG", "CH93 0076 2011 6238 5295 7", "ubswchzh80a")
         },
         text: "RF18 5390 0754 7034".to_owned(),
+        number: "RE-26-1002".to_owned(),
         amount: 5,
-        ..transfer()
     };
     let file = transfers(&batch(), false, &[transfer(), swiss]).unwrap();
     assert_eq!(file, include_str!("../data/transfers.xml").trim_end());
@@ -79,7 +79,11 @@ fn a_file_of_debits() {
         text: "Tea".to_owned(),
         ..debit()
     };
-    let list = [debit(), first, debit()];
+    let third = Debit {
+        number: "D-3".to_owned(),
+        ..debit()
+    };
+    let list = [debit(), first, third];
     let file = debits(&batch(), "DE98ZZZ09999999999", Scheme::Core, &list).unwrap();
     assert_eq!(file, include_str!("../data/debits.xml").trim_end());
     let wrong = debits(&batch(), "DE99ZZZ09999999999", Scheme::Core, &list);
@@ -90,6 +94,7 @@ fn a_file_of_debits() {
 fn which_payment_is_wrong() {
     let bad = |change: fn(&mut Transfer)| {
         let mut second = transfer();
+        second.number = "RE-26-1002".to_owned();
         change(&mut second);
         transfers(&batch(), false, &[transfer(), second]).unwrap_err()
     };
@@ -115,8 +120,11 @@ fn which_payment_is_wrong() {
     // A wrong debit is found by its place in the list, not in its group.
     let mut last = debit();
     last.amount = -1;
+    last.number = "D-3".to_owned();
+    let mut second = debit();
+    second.number = "D-2".to_owned();
     last.turn = Turn::Last;
-    let list = [debit(), debit(), last];
+    let list = [debit(), second, last];
     let wrong = debits(&batch(), "DE98ZZZ09999999999", Scheme::Company, &list);
     assert_eq!(wrong.unwrap_err(), Error::BadLine(2, "amount"));
 }
@@ -151,36 +159,54 @@ fn what_the_bank_says() {
     <OrgnlGrpInfAndSts><OrgnlMsgId>2026-12-22-1</OrgnlMsgId><OrgnlMsgNmId>pain.001</OrgnlMsgNmId></OrgnlGrpInfAndSts>
     <OrgnlPmtInfAndSts><OrgnlPmtInfId>2026-12-22-1-1</OrgnlPmtInfId><PmtInfSts>PART</PmtInfSts>
       <TxInfAndSts><OrgnlEndToEndId>RE-26-1001</OrgnlEndToEndId><TxSts>RJCT</TxSts>
-        <StsRsnInf><Rsn><Cd>AC04</Cd></Rsn><AddtlInf>Closed &amp; gone</AddtlInf><AddtlInf>Sorry</AddtlInf></StsRsnInf></TxInfAndSts>
+        <StsRsnInf><Rsn><Cd>AC04</Cd></Rsn><AddtlInf>Closed &amp; gone</AddtlInf><AddtlInf>Sorry</AddtlInf></StsRsnInf><StsRsnInf><Rsn><Cd>AM04</Cd></Rsn></StsRsnInf></TxInfAndSts>
       <TxInfAndSts><OrgnlEndToEndId>RE-26-1002</OrgnlEndToEndId><TxSts>ACSC</TxSts></TxInfAndSts>
     </OrgnlPmtInfAndSts></CstmrPmtStsRpt></Document>"#;
-    let reply = |number: &str, verdict, reason: &str, text: &str| Reply {
+    let reply = |number: &str, verdict, status: &str, reason: &str, text: &str| Reply {
+        about: if number.is_empty() {
+            About::Group
+        } else {
+            About::One
+        },
         batch: "2026-12-22-1".to_owned(),
         group: "2026-12-22-1-1".to_owned(),
         number: number.to_owned(),
         verdict: Some(verdict),
-        reason: reason.to_owned(),
+        status: status.to_owned(),
+        reasons: reason.split_whitespace().map(str::to_owned).collect(),
         text: text.to_owned(),
     };
     assert_eq!(
         replies(file.as_bytes(), 1_000).unwrap(),
         [
-            reply("", Verdict::Partly, "", ""),
+            reply("", Verdict::Partly, "PART", "", ""),
             reply(
                 "RE-26-1001",
                 Verdict::Refused,
-                "AC04",
+                "RJCT",
+                "AC04 AM04",
                 "Closed & gone Sorry"
             ),
-            reply("RE-26-1002", Verdict::Done, "", ""),
+            reply("RE-26-1002", Verdict::Done, "ACSC", "", ""),
         ]
     );
-    assert_eq!(replies(file.as_bytes(), 3).unwrap_err(), Error::TooLarge);
-    let unknown = file.replace("ACSC", "XXXX");
+    assert_eq!(replies(file.as_bytes(), 3).unwrap().len(), 3);
+    assert_eq!(replies(file.as_bytes(), 2).unwrap_err(), Error::TooLarge);
+    // One word that is not known does not hide the rest.
+    let unknown = replies(file.replace("ACSC", "BLCK").as_bytes(), 1_000).unwrap();
     assert_eq!(
-        replies(unknown.as_bytes(), 1_000).unwrap_err(),
-        Error::Damaged
+        (unknown[2].verdict, unknown[2].status.as_str()),
+        (Some(Verdict::Unknown), "BLCK")
     );
+    // One that does not say whose it is must not look as if all were refused.
+    let nameless = file.replace("<OrgnlEndToEndId>RE-26-1001</OrgnlEndToEndId>", "");
+    let nameless = replies(nameless.as_bytes(), 1_000).unwrap();
+    assert_eq!(
+        (nameless[1].about, nameless[1].number.as_str()),
+        (About::One, "")
+    );
+    let two = file.replace("<TxSts>ACSC", "<TxSts>RJCT</TxSts><TxSts>ACSC");
+    assert_eq!(replies(two.as_bytes(), 1_000).unwrap_err(), Error::Damaged);
     for cut in 0..file.len() - 1 {
         assert!(replies(&file.as_bytes()[..cut], 1_000).is_err(), "{cut}");
     }
@@ -191,4 +217,25 @@ fn what_the_bank_says() {
     ] {
         assert!(replies(bad.as_bytes(), 1_000).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn numbers_and_texts_come_back_as_they_were() {
+    let twice = transfers(&batch(), false, &[transfer(), transfer()]);
+    assert_eq!(twice.unwrap_err(), Error::BadLine(1, "number"));
+    let twice = debits(
+        &batch(),
+        "DE98ZZZ09999999999",
+        Scheme::Core,
+        &[debit(), debit()],
+    );
+    assert_eq!(twice.unwrap_err(), Error::BadLine(1, "number"));
+    // Each of these becomes two letters.
+    let long = |n| Transfer {
+        text: "ß".repeat(n),
+        ..transfer()
+    };
+    assert!(transfers(&batch(), false, &[long(70)]).is_ok());
+    let cut = transfers(&batch(), false, &[long(71)]);
+    assert_eq!(cut.unwrap_err(), Error::BadLine(0, "text"));
 }

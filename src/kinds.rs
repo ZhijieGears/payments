@@ -178,7 +178,7 @@ pub struct Back {
 /// How far a refund or payout is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sent {
-    /// Whoever gets it has to accept it first.
+    /// Somebody has to do something first: whoever gets it, or, if there is a `failure`, we.
     Waiting,
     /// On the way.
     Moving,
@@ -495,8 +495,8 @@ pub trait Provider {
         refund: &Which,
         call: &Call,
     ) -> Result<Request<Vec<u8>>, Error>;
-    /// What the answer to [`Provider::refund`] or [`Provider::find_refund`] means.
-    fn refunded(&self, answer: &Response<Vec<u8>>) -> Answer<Refund>;
+    /// What the answer to [`Provider::refund`] or [`Provider::find_refund`] means. `number` is yours of the refund: an answer about another one is not known.
+    fn refunded(&self, number: &str, answer: &Response<Vec<u8>>) -> Answer<Refund>;
 
     /// Pays somebody.
     fn pay_out(&self, pay: &Pay, call: &Call) -> Result<Request<Vec<u8>>, Error>;

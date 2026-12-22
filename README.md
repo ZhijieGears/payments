@@ -18,7 +18,7 @@ http = "1.6" # requests and answers
 jiff = "1.1" # days and times
 ```
 
-Amounts are `i64` in the smallest unit of their currency as ISO 4217 has it: 1250 are 12.50 EUR, 500 are 500 JPY. Whatever a provider counts otherwise is converted. Currencies are three capital letters. All types of requests and answers are `Clone`, `Debug` and `PartialEq`, but `Collect`, `Step` and `Part`, which hold a request and are `Debug` only. `Error` is `Copy` and a `std::error::Error`.
+Amounts are `i64` in the smallest unit of their currency as ISO 4217 has it: 1250 are 12.50 EUR, 500 are 500 JPY. Whatever a provider counts otherwise is converted. Currencies are three capital letters. All types of requests and answers are `Clone`, `Debug` and `PartialEq`, but `Collect`, `Step` and `Part`, which hold a request and are `Debug` only. `Error` is `Copy` and a `std::error::Error`. What you fill in has a `Default` (`Order`, `Back`, `Pay`, `Which`, `Account`, `Address`, `Transfer`, the keys), but for `Call`, `Agree`, `Batch` and `Debit`; what comes back has none.
 
 ## Collect
 
@@ -69,7 +69,7 @@ let answer = Response::new(br#"{"id":"cs_1","object":"checkout.session","mode":"
     "payment_status":"paid","client_reference_id":"ORDER_1001","amount_total":1250,"currency":"eur","payment_intent":"pi_1"}"#.to_vec());
 let Answer::Done(payment) = stripe.found(&answer) else { panic!() };
 assert_eq!(payment.state, State::Paid);
-assert!(payment.settles(&order)); // number, amount and currency: only then it is this order that is paid
+assert!(payment.settles(&order)); // state, number, amount and currency: only then it is this order that is paid
 assert_eq!(payment.id, "pi_1");   // store this one instead: refunds need it
 # Ok::<(), Error>(())
 ```
@@ -78,9 +78,13 @@ assert_eq!(payment.id, "pi_1");   // store this one instead: refunds need it
 | --- | --- | --- |
 | `Done(T)` | The provider has done it, and has signed it if it signs | Go on |
 | `Refused(Why, Said)` | It has not done it, and will not | Stop. Somebody may have to look at it. A new try needs a new number |
-| `Unknown(Said)` | Nobody knows: no sense in the answer, an error on their side, too many requests, a wrong signature. No answer at all is the same | Make the request again **with the same number** and send it, after a while; or ask with `find` |
+| `Unknown(Said)` | Nobody knows: no sense in the answer, an error on their side, too many requests, a wrong signature under something done. No answer at all is the same | See below |
 
-`Said { code, text, trace }` is what the provider said, in its own words, for those who look after the system. Our own codes in `Unknown` are `damaged`, `bad_signature`, `too_large` and `not_offered`.
+**When nobody knows**, money may have moved. Make the same request again, all of it as before, **with the same number**, after a while: it is done only once. With Stripe that holds for **24 hours** only: after that the same number moves money a second time. It also repeats an error on its side for as long, whatever happened. So if it is still not known after some tries, or a day has gone by, ask first, by your number: `find`, `find_refund` or `find_payout` with an empty `id`. `Refused(NotFound)` then means that it was not done, and you may begin anew with a new number. What Stripe finds by the number of a payment may be a minute old, and this search is not offered to accounts in India; before that wait a few minutes. A page nobody has seen (`collect`) moves nothing: simply make another with a new number.
+
+What is refused need not be signed: WeChat Pay and Alipay do not always do it.
+
+`Said { code, text, trace }` is what the provider said, in its own words, for those who look after the system; for a card refused by Stripe `code` is the reason of the bank, as `insufficient_funds`. Our own codes in `Unknown` are `damaged`, `bad_signature`, `too_large` and `not_offered`.
 
 | `Why`, with `code()` | |
 | --- | --- |
@@ -105,9 +109,9 @@ assert_eq!(payment.id, "pi_1");   // store this one instead: refunds need it
 | `Order` | |
 | --- | --- |
 | `number: String` | 1 to 32 letters, digits, `-`, `_`; for WeChat Pay 6 at least |
-| `amount: i64`, `currency: String` | WeChat Pay and Alipay: `CNY` only |
+| `amount: i64`, `currency: String` | WeChat Pay and Alipay: `CNY` only. Stripe takes KWD and other currencies with three digits only in steps of 10, and MGA in steps of 100: else `BadField("amount")` |
 | `title: String` | Cut if too long for them. Alipay does not get `/`, `=`, `&` |
-| `until: Option<Timestamp>` | Stripe: 30 minutes to 24 hours from `now`, else `BadField("until")`; not for `App` |
+| `until: Option<Timestamp>` | Stripe: 30 minutes to 24 hours from `now`, else `BadField("until")`, also when the same is sent again later: leave some room. Not for `App`. With WeChat Pay and Alipay it is not checked whether it is over |
 | `notify: String` | https; WeChat Pay needs it. Stripe has one address for all, set in its dashboard |
 | `back: String` | https; Stripe needs it but for `App`. Where they also come if they gave up |
 
@@ -120,7 +124,7 @@ assert_eq!(payment.id, "pi_1");   // store this one instead: refunds need it
 | `Paid` | Also if it was paid back later |
 | `Closed` | Will never be paid: too late, closed by us, failed for good |
 
-`Which { number, id }` names one: Stripe by `id` only, WeChat Pay and Alipay by either. `close(&which, &call)` and `closed(&answer)`, which gives `Answer<()>`, end a payment nobody has paid; it can be paid until this is done. With Alipay there is no payment before the customer has opened it: until then `find` and `close` are `Refused(NotFound)`, and what was shown can still be used. So give an `until`.
+`Which { number, id }` names one, by either. By `number` Stripe finds a payment only once the customer has paid or tried to; of several with that number you get the one that was paid. `close` needs the `id` with Stripe. `close(&which, &call)` and `closed(&answer)`, which gives `Answer<()>`, end a payment nobody has paid; it can be paid until this is done. With Alipay there is no payment before the customer has opened it: until then `find` and `close` are `Refused(NotFound)`, and what was shown can still be used. So give an `until`.
 
 ## Pay back
 
@@ -140,16 +144,16 @@ let back = Back {
 let request = stripe.refund(&back, &call)?;
 assert_eq!(request.headers()["idempotency-key"], "refund-BACK_1");
 let answer = http::Response::new(br#"{"id":"re_1","object":"refund","status":"pending","amount":400,"currency":"eur","payment_intent":"pi_1"}"#.to_vec());
-let Answer::Done(refund) = stripe.refunded(&answer) else { panic!() };
+let Answer::Done(refund) = stripe.refunded("BACK_1", &answer) else { panic!() };
 assert_eq!(refund.state, Sent::Moving);
 # Ok::<(), Error>(())
 ```
 
-`find_refund(&payment, &refund, &call)` asks how far it is; both are `Which`: Stripe needs the `id` of the refund, the others your number of both. Its answer is read by `refunded`, too. `Refund { number, id, payment: Which, state: Sent, amount: Option<i64>, currency, at, failure }`.
+`find_refund(&payment, &refund, &call)` asks how far it is; both are `Which`: Stripe takes the `id` of the refund, or its `number` together with the `id` of the payment; the others take your number of both. Its answer is read by `refunded(number, &answer)`, too; an answer about another refund is `Unknown`. `Refund { number, id, payment: Which, state: Sent, amount: Option<i64>, currency, at, failure }`.
 
 | `Sent` | |
 | --- | --- |
-| `Waiting` | Whoever gets it has to do something first |
+| `Waiting` | Somebody has to do something first: whoever gets it, or **we**, if there is a `failure`: WeChat Pay says `ABNORMAL` when a card does not take a refund. Then the money is neither with them nor with us until somebody has settled it on its pages. Do not pay it back again |
 | `Moving` | On the way: ask again |
 | `Done` | Arrived, as far as the provider knows |
 | `Failed` | Did not arrive; the money is ours again |
@@ -167,7 +171,7 @@ Alipay says to a refund only the sum of all refunds, so `amount` is `None`; and 
 | `name` | – | Sealed before it is sent. Needed from 2000.00 on | Needed with a phone number or e-mail |
 | `scene`, `facts: Vec<(String, String)>` | – | Needed: the number of the scene you applied for, as `1005`, and what it asks for | The name of the scene, as `佣金报酬`, and what it asks for: needed for shops from 2026 on |
 | `number` | As orders | Letters and digits only | As orders |
-| Special | `find_payout` needs the `id` | Is `Waiting` until they accept it: give `hand` (JSON) to `requestMerchantTransfer` in your page | The app has to work with certificates. 0.10 at least |
+| Special | – | Is `Waiting` until they accept it: give `hand` (JSON) to `requestMerchantTransfer` in your page | The app has to work with certificates. 0.10 at least |
 
 ## Again and again
 
@@ -255,7 +259,7 @@ assert_eq!((rows[0].kind, rows[0].number.as_str(), rows[0].amount, rows[0].fee),
 
 `Row { kind: Kind, number, id, payment: Which, amount, fee, currency, at, title }`: `amount` is above nought if it came in, below if it went out, before the fee; `fee` is what the provider kept, below nought if it gave some back. For a refund `payment` is what it is of. `Kind` is `Payment`, `Refund` or `Other`. The number `100_000_000` is how many bytes a file may have, unpacked: more is `Unknown` with `too_large`.
 
-A day is one of China for WeChat Pay and Alipay, ready the next day from 10 o'clock there on: earlier is `Unknown` or `Refused`; a day without anything has no rows. For Stripe it is one of UTC, and the currency is that of your balance. To compare it with your own list there is [reconcile](https://github.com/ZhijieGears/reconcile).
+A day is one of China for WeChat Pay and Alipay, ready the next day from 10 o'clock there on: earlier is `Unknown` or `Refused`; a day without anything has no rows. For Stripe it is one of UTC, and the currency is that of your balance. **It gives a day that is not over as far as it has come, without saying so**: ask for no day before the next one has begun. Fees finer than the smallest unit (ISK, UGX) are rounded, so sums of them may differ. A statement of WeChat Pay with a title that has `` ,` `` in it is `Unknown` with `damaged`, as amounts could be forged by it; titles sent from here never have it. To compare it with your own list there is [reconcile](https://github.com/ZhijieGears/reconcile).
 
 ## Keys
 
@@ -293,7 +297,7 @@ let all: [&dyn Provider; 2] = [&wechat, &alipay]; // to be chosen while running
 Euros within SEPA, as every bank there takes them: upload them, or send them by EBICS.
 
 ```rust
-use payments::{Account, Batch, Debit, Error, Scheme, Transfer, Turn, Verdict, debits, is_iban, replies, transfers};
+use payments::{About, Account, Batch, Debit, Error, Scheme, Transfer, Turn, Verdict, debits, is_iban, replies, transfers};
 
 let account = |name: &str, iban: &str| Account { name: name.into(), iban: iban.into(), ..Account::default() };
 let batch = Batch {
@@ -319,26 +323,27 @@ let fee = Debit {
 let file: String = debits(&batch, "DE98ZZZ09999999999", Scheme::Core, &[fee])?; // pain.008.001.08
 assert!(file.contains("<SeqTp>RCUR</SeqTp>"));
 
-// What the bank says to it: pain.002 of any version, 100,000 replies at most.
+// What the bank says to it: pain.002 of any version, here 100,000 replies at most.
 let said = br#"<Document><CstmrPmtStsRpt><OrgnlGrpInfAndSts><OrgnlMsgId>2026-12-22-1</OrgnlMsgId></OrgnlGrpInfAndSts>
     <OrgnlPmtInfAndSts><OrgnlPmtInfId>2026-12-22-1-1</OrgnlPmtInfId><TxInfAndSts><OrgnlEndToEndId>S-12-1</OrgnlEndToEndId>
     <TxSts>RJCT</TxSts><StsRsnInf><Rsn><Cd>AC04</Cd></Rsn></StsRsnInf></TxInfAndSts></OrgnlPmtInfAndSts></CstmrPmtStsRpt></Document>"#;
-let reply = &replies(said, 100_000)?[0];
-assert_eq!((reply.number.as_str(), reply.verdict, reply.reason.as_str()), ("S-12-1", Some(Verdict::Refused), "AC04"));
+let all = replies(said, 100_000)?;
+let reply = all.iter().find(|r| r.about == About::One).unwrap();
+assert_eq!((reply.number.as_str(), reply.verdict, reply.reasons[0].as_str()), ("S-12-1", Some(Verdict::Refused), "AC04"));
 assert!(!is_iban("DE89370400440532013001"));
 # Ok::<(), Error>(())
 ```
 
 | | |
 | --- | --- |
-| `Account { name, iban, bic, address }` | `bic` may be empty. `address: Option<Address>` is needed if the bank is outside of the European Economic Area, as in Switzerland or the United Kingdom: `Address { street, house, code, town, country }`, the last two always |
+| `Account { name, iban, bic, address }` | `bic` may be empty. `address: Option<Address>` is that of whoever pays: `Batch::ours` for transfers, `Debit::from` for debits. Banks want it if one of the two accounts is outside of the European Economic Area, as in Switzerland or the United Kingdom; this is not checked. `Address { street, house, code, town, country }`, the last two always |
 | Letters | Names and texts are written with those every bank has to take: `ü` is `ue`, `ł` is `l`, `&` is `+`, whatever has none is `.`. Names are cut at 70 |
-| Numbers | Letters, digits, blanks and `/-?:().,'+`, no `/` at the ends and no `//`; else an error, as they have to come back unchanged |
-| `text` | 140 letters at most. `RF18 5390 0754 7034` with the right check digits is written as a reference |
+| Numbers | Letters, digits, blanks and `/-?:().,'+`, no `/` at the ends and no `//`; else an error, as they have to come back unchanged. None may be there twice in a file |
+| `text` | 140 letters at most as it is written, `ß` being two. `RF18 5390 0754 7034` with the right check digits is written as a reference |
 | `Turn` | `First`, `Next`, `Last`, `Only`: each has a group of its own in the file |
 | `Scheme` | `Core`, `Company` (B2B) |
-| `Reply { batch, group, number, verdict, reason, text }` | `number` empty: about the group; `group` empty as well: about the file. Groups are your number with `-1`, `-2`... behind it |
-| `Verdict` | `Waiting`, `Accepted`, `Partly`, `Done`, `Refused`; `None` if only a reason is said. Not every bank says `Done`: that it is paid is in the statement |
+| `Reply { about, batch, group, number, verdict, status, reasons, text }` | `about: About` is `File`, `Group` or `One`. If it is `One` and `number` is empty, the bank does not say which payment it means: ask it, and send nothing again. `status` is its own word, as `RJCT`; `reasons: Vec<String>`. Groups are your number with `-1`, `-2`... behind it |
+| `Verdict` | `Waiting`, `Accepted`, `Partly`, `Done`, `Refused`, `Unknown` (see `status`); `None` if only a reason is said. Not every bank says `Done`: that it is paid is in the statement |
 
 The day is not checked: whether it is a working day and early enough is for your bank to say.
 
@@ -350,12 +355,12 @@ These are for what is wrong on our side or with something sent to us. What a pro
 | --- | --- | --- |
 | `not_offered` | `NotOffered(&'static str)` | The provider has no such thing: `web`, `shown`, `inside`, `agreement` |
 | `bad_key` | `BadKey(&'static str)` | Which field of the keys |
-| `bad_field` | `BadField(&'static str)` | Which field of the order, refund, payout, agreement or batch. A `Which` is called by what it names: `payment`, `refund`, `payout`, `agreement` |
+| `bad_field` | `BadField(&'static str)` | Which field of the call (`random`: 16 to 32 letters and digits, for WeChat Pay), order, refund, payout, agreement or batch. A `Which` is called by what it names: `payment`, `refund`, `payout`, `agreement` |
 | `bad_line` | `BadLine(usize, &'static str)` | Which payment of a file, from 0 on, and which field |
 | `bad_signature` | `BadSignature` | Not sent by the provider, or changed. WeChat Pay sends wrong ones on purpose to try you |
 | `stale` | `Stale` | Signed more than 5 minutes ago, or ahead |
-| `not_ours` | `NotOurs` | For another shop or app |
-| `damaged` | `Damaged` | Cannot be read |
+| `not_ours` | `NotOurs` | For another merchant (WeChat Pay) or app (Alipay) |
+| `damaged` | `Damaged` | Cannot be read; files of banks have to be UTF-8 |
 | `too_large` | `TooLarge` | More than 100,000 payments in a file, or more replies than allowed |
 
 ## Time and memory

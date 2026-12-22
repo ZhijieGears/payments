@@ -105,7 +105,7 @@ fn how_far_a_payment_is() {
         request.uri(),
         "https://api.stripe.com/v1/payment_intents/pi_1?expand[]=latest_charge"
     );
-    let without = stripe.find(&crate::both::number("ORDER_1001"), &call());
+    let without = stripe.find(&id(""), &call());
     assert_eq!(without.unwrap_err(), Error::BadField("payment"));
 
     let session = |status, paid, intent: &str| {
@@ -224,7 +224,7 @@ fn paid_back_and_paid_out() {
         Error::BadField("payment")
     );
     let text = r#"{"id":"re_1","object":"refund","amount":400,"currency":"eur","payment_intent":"pi_1","status":"failed","failure_reason":"lost_or_stolen_card","metadata":{"number":"BACK_1"}}"#;
-    let Answer::Done(refund) = stripe.refunded(&answer(200, text)) else {
+    let Answer::Done(refund) = stripe.refunded("BACK_1", &answer(200, text)) else {
         panic!()
     };
     assert_eq!(
@@ -398,4 +398,117 @@ fn wrong_keys() {
     assert_eq!(bad(keys("pk_live_1", "whsec_1")), Error::BadKey("secret"));
     assert_eq!(bad(keys("sk_live_1\n", "whsec_1")), Error::BadKey("secret"));
     assert_eq!(bad(keys("rk_live_1", "secret")), Error::BadKey("events"));
+}
+
+#[test]
+fn what_nobody_answered_is_found_by_our_number() {
+    let stripe = stripe();
+    let ours = |number: &str| payments::Which {
+        number: number.to_owned(),
+        id: String::new(),
+    };
+    let list = |kind: &str, more: bool, items: &str| {
+        let body = format!(r#"{{"object":"{kind}","has_more":{more},"data":[{items}]}}"#);
+        answer(200, &body)
+    };
+
+    let request = stripe.find(&ours("ORDER_1001"), &call()).unwrap();
+    assert_eq!(
+        request.uri(),
+        "https://api.stripe.com/v1/payment_intents/search?query=metadata%5B%27number%27%5D%3A%27ORDER_1001%27&limit=100&expand[]=data.latest_charge"
+    );
+    let one = |id: &str, status: &str| {
+        format!(
+            r#"{{"id":"{id}","object":"payment_intent","status":"{status}","amount":1250,"currency":"eur","metadata":{{"number":"ORDER_1001"}}}}"#
+        )
+    };
+    let two = [one("pi_1", "canceled"), one("pi_2", "succeeded")].join(",");
+    let Answer::Done(found) = stripe.found(&list("search_result", false, &two)) else {
+        panic!()
+    };
+    assert_eq!((found.id.as_str(), found.state), ("pi_2", State::Paid));
+    let nothing = stripe.found(&list("search_result", false, ""));
+    assert!(matches!(nothing, Answer::Refused(Why::NotFound, _)));
+    assert_eq!(
+        stripe.find(&ours("a' OR 'b"), &call()).unwrap_err(),
+        Error::BadField("payment")
+    );
+
+    let request = stripe.find_refund(&id("pi_1"), &ours("BACK_2"), &call());
+    assert_eq!(
+        request.unwrap().uri(),
+        "https://api.stripe.com/v1/refunds?payment_intent=pi_1&limit=100"
+    );
+    let refund = |number: &str| {
+        format!(
+            r#"{{"id":"re_{number}","object":"refund","amount":400,"currency":"eur","payment_intent":"pi_1","status":"succeeded","metadata":{{"number":"{number}"}}}}"#
+        )
+    };
+    let two = [refund("BACK_1"), refund("BACK_2")].join(",");
+    let Answer::Done(found) = stripe.refunded("BACK_2", &list("list", false, &two)) else {
+        panic!()
+    };
+    assert_eq!(found.id, "re_BACK_2");
+    let nothing = stripe.refunded("BACK_3", &list("list", false, &two));
+    assert!(matches!(nothing, Answer::Refused(Why::NotFound, _)));
+    // There are more than these: it may be among them.
+    let more = stripe.refunded("BACK_3", &list("list", true, &two));
+    assert!(matches!(more, Answer::Unknown(_)));
+    let other = stripe.refunded("BACK_3", &answer(200, &refund("BACK_1")));
+    assert!(matches!(other, Answer::Unknown(_)));
+
+    let request = stripe.find_payout(&ours("PAY_1"), &call()).unwrap();
+    assert_eq!(
+        request.uri(),
+        "https://api.stripe.com/v1/transfers?transfer_group=PAY_1&limit=1"
+    );
+    let transfer = r#"{"id":"tr_1","object":"transfer","amount":900,"currency":"eur","reversed":false,"metadata":{"number":"PAY_1"}}"#;
+    let found = stripe.paid_out(&list("list", false, transfer));
+    assert!(matches!(found, Answer::Done(one) if one.id == "tr_1"));
+    let nothing = stripe.paid_out(&list("list", false, ""));
+    assert!(matches!(nothing, Answer::Refused(Why::NotFound, _)));
+}
+
+#[test]
+fn closed_is_only_what_is_closed() {
+    let stripe = stripe();
+    let said = |body: &str| stripe.closed(&answer(200, body));
+    let done = r#"{"id":"cs_1","object":"checkout.session","mode":"payment","status":"expired","payment_status":"unpaid"}"#;
+    assert_eq!(said(done), Answer::Done(()));
+    let done = r#"{"id":"pi_1","object":"payment_intent","status":"canceled"}"#;
+    assert_eq!(said(done), Answer::Done(()));
+    for body in [
+        "{}",
+        "null",
+        "1",
+        r#"{"id":"pi_1","object":"payment_intent","status":"succeeded"}"#,
+        r#"{"id":"cs_1","object":"checkout.session","mode":"payment","status":"open","payment_status":"unpaid"}"#,
+    ] {
+        assert!(matches!(said(body), Answer::Unknown(_)), "{body}");
+    }
+}
+
+#[test]
+fn a_bank_that_said_no_after_days() {
+    let now = 1_797_937_200;
+    let body = r#"{"id":"evt_1","type":"checkout.session.async_payment_failed","created":1797937200,"data":{"object":{"id":"cs_1","object":"checkout.session","mode":"payment","status":"complete","payment_status":"unpaid","payment_intent":"pi_1","amount_total":1250,"currency":"eur","client_reference_id":"ORDER_1001"}}}"#;
+    let push = message(body, "whsec_1", now);
+    let stripe = Stripe::new(&StripeKeys {
+        secret: "sk_test_123".to_owned(),
+        events: vec!["whsec_1".to_owned()],
+    })
+    .unwrap();
+    let event = stripe
+        .event(&push, jiff::Timestamp::from_second(now).unwrap())
+        .unwrap();
+    let What::Payment(one) = event.what else {
+        panic!()
+    };
+    assert_eq!(one.state, State::Closed);
+    assert_eq!(one.failure.unwrap().code, "async_payment_failed");
+    let empty = Stripe::new(&StripeKeys {
+        secret: "sk_test_123".to_owned(),
+        events: vec!["whsec_".to_owned()],
+    });
+    assert_eq!(empty.unwrap_err(), Error::BadKey("events"));
 }
