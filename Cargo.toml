@@ -1,0 +1,51 @@
+[package]
+name = "payments"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "Collect, refund and pay out with Stripe, WeChat Pay and Alipay, and files of SEPA payments for banks"
+repository = "https://github.com/ZhijieGears/payments"
+publish = false
+
+[features]
+# Cards and much more, in most of the world.
+stripe = ["online"]
+# WeChat Pay for merchants in mainland China, interface 3.
+wechat = ["online"]
+# Alipay for merchants in mainland China.
+alipay = ["online", "dep:md-5", "dep:encoding_rs", "dep:flate2"]
+# Files for banks: transfers and direct debits in euros, and what the bank says to them.
+sepa = ["dep:quick-xml"]
+# What the three providers share.
+online = ["dep:http", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
+
+[dependencies]
+aws-lc-rs = { version = "1.20", optional = true }
+base64 = { version = "0.23", optional = true }
+encoding_rs = { version = "0.8.44", optional = true }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"], optional = true }
+http = { version = "1.6", optional = true }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+md-5 = { version = "0.11", optional = true }
+quick-xml = { version = "0.43", optional = true }
+serde_json = { version = "1.0.157", features = ["raw_value"], optional = true }
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+expect_used = "warn"
+panic = "warn"
+unwrap_used = "warn"
+indexing_slicing = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.release]
+debug = "line-tables-only"
