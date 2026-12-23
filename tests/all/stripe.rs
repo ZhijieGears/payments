@@ -33,6 +33,20 @@ fn message(body: &str, secret: &str, at: i64) -> Request<Vec<u8>> {
 }
 
 #[test]
+fn what_is_secret_is_not_shown() {
+    let shown = Way::Shown {
+        code: "280000000000000000".to_owned(),
+    };
+    assert_eq!(format!("{shown:?}"), "Shown { .. }");
+    let hand = Go::Hand("pi_1_secret_2".to_owned());
+    assert_eq!(format!("{hand:?}"), "Hand(..)");
+    let open = Go::Open("https://pay.example".to_owned());
+    assert_eq!(format!("{open:?}"), r#"Open("https://pay.example")"#);
+    let collect = stripe().collect(&order(1250, "EUR"), &Way::Web, &call());
+    assert!(!format!("{collect:?}").contains("sk_test_123"));
+}
+
+#[test]
 fn a_page_to_pay_on() {
     let stripe = stripe();
     let mut order = order(1250, "EUR");

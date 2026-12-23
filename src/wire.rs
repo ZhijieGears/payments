@@ -1,6 +1,6 @@
 //! Requests put together and answers taken apart.
 
-use http::{HeaderMap, Method, Request, Response};
+use http::{HeaderMap, HeaderValue, Method, Request, Response};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::{Offset, TimeZone};
@@ -13,7 +13,7 @@ use crate::money;
 /// What we call ourselves.
 const AGENT: &str = concat!("payments/", env!("CARGO_PKG_VERSION"));
 
-/// A request with headers whose values may come from a caller.
+/// A request with headers whose values may come from a caller; what stands behind `authorization` is not shown by `Debug`.
 pub(crate) fn request(
     method: Method,
     address: &str,
@@ -26,7 +26,9 @@ pub(crate) fn request(
         .header("accept", "application/json")
         .header("user-agent", AGENT);
     for (name, value) in headers {
-        out = out.header(*name, *value);
+        let mut value = HeaderValue::from_str(value).map_err(|_| Error::BadField("number"))?;
+        value.set_sensitive(*name == "authorization");
+        out = out.header(*name, value);
     }
     out.body(body).map_err(|_| Error::BadField("number"))
 }

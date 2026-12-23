@@ -13,7 +13,7 @@ What it does **not** do: send, repeat, store or receive anything; take the numbe
 
 ```toml
 [dependencies]
-payments = { git = "https://github.com/ZhijieGears/payments", tag = "v0.1.0", features = ["stripe"] }
+payments = { git = "https://github.com/ZhijieGears/payments", tag = "v0.1.1", features = ["stripe"] }
 http = "1.6" # requests and answers
 jiff = "1.1" # days and times
 ```
@@ -263,7 +263,7 @@ A day is one of China for WeChat Pay and Alipay, ready the next day from 10 o'cl
 
 ## Keys
 
-All are read once by `new`, which takes 0.1 ms and says `BadKey(field)` if one cannot be right. Keys are texts as you got them, with or without the `-----BEGIN` lines; private ones are RSA, PKCS#1 or PKCS#8. No key is in what `Debug` writes of `Stripe`, `WeChat` and `Alipay`; the structs of keys have no `Debug`.
+All are read once by `new`, which takes 0.1 ms and says `BadKey(field)` if one cannot be right. Keys are texts as you got them, with or without the `-----BEGIN` lines; private ones are RSA, PKCS#1 or PKCS#8. No key is in what `Debug` writes of `Stripe`, `WeChat` and `Alipay`; the structs of keys have no `Debug`. It leaves out what is in `Go::Hand` and `Way::Shown`, too, and the `authorization` of a request.
 
 ```rust,no_run
 use payments::{Alipay, AlipayContract, AlipayKeys, Error, Provider, WeChat, WeChatKeys};

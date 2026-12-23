@@ -1,5 +1,7 @@
 //! What is asked and what comes back, the same for all providers.
 
+use std::fmt;
+
 use http::{Request, Response};
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -35,7 +37,9 @@ pub struct Order {
 }
 
 /// Where the customer is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` does not show the code of `Shown`: whoever has it can collect with it.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Way {
     /// In front of a browser on a computer.
     Web,
@@ -58,6 +62,19 @@ pub enum Way {
     },
     /// Is in an app of ours.
     App,
+}
+
+impl fmt::Debug for Way {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Web => f.write_str("Web"),
+            Self::Phone { ip } => f.debug_struct("Phone").field("ip", ip).finish(),
+            Self::Scan => f.write_str("Scan"),
+            Self::Shown { .. } => f.debug_struct("Shown").finish_non_exhaustive(),
+            Self::Inside { payer } => f.debug_struct("Inside").field("payer", payer).finish(),
+            Self::App => f.write_str("App"),
+        }
+    }
 }
 
 /// How to begin a payment.
@@ -83,7 +100,9 @@ pub struct Start {
 }
 
 /// What comes next.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` does not show what is in `Hand`: it may be a secret of the payment.
+#[derive(Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "there is one at a time, and it is taken apart at once"
@@ -97,6 +116,17 @@ pub enum Go {
     Hand(String),
     /// Nothing: it was tried at once.
     Done(Payment),
+}
+
+impl fmt::Debug for Go {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(address) => f.debug_tuple("Open").field(address).finish(),
+            Self::Show(code) => f.debug_tuple("Show").field(code).finish(),
+            Self::Hand(_) => f.debug_tuple("Hand").finish_non_exhaustive(),
+            Self::Done(payment) => f.debug_tuple("Done").field(payment).finish(),
+        }
+    }
 }
 
 /// Which payment, refund or payout: by your number, by that of the provider, or both.
